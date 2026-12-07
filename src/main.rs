@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use ssh::{RouterStatus, SshConfig};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use stun::{NatType, StunTestResult};
 
 const PRESET_STUN_SERVERS: &[&str] = &[
@@ -23,6 +23,8 @@ const PRESET_STUN_SERVERS: &[&str] = &[
 struct AppConfig {
     ssh: SshConfig,
     stun_server: String,
+    #[serde(default)]
+    save_password: bool,
 }
 
 impl Default for AppConfig {
@@ -30,6 +32,7 @@ impl Default for AppConfig {
         Self {
             ssh: SshConfig::default(),
             stun_server: PRESET_STUN_SERVERS[0].to_string(),
+            save_password: false,
         }
     }
 }
@@ -42,13 +45,14 @@ enum WorkerEvent {
     ToggleDone {
         action_name: String,
         action_res: Result<String, String>,
-        router: Result<RouterStatus, String>,
+        router: Option<Result<RouterStatus, String>>,
         stun: StunTestResult,
     },
 }
 
 struct RouterNatApp {
     config: AppConfig,
+    port_input: String,
     show_password: bool,
     busy: bool,
     busy_text: String,
@@ -63,8 +67,10 @@ impl RouterNatApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         let config = load_config();
+        let port_input = config.ssh.port.to_string();
         Self {
             config,
+            port_input,
             show_password: false,
             busy: false,
             busy_text: String::new(),
@@ -84,8 +90,22 @@ impl RouterNatApp {
         }
     }
 
+    fn sync_port(&mut self) -> Result<(), String> {
+        match self.port_input.trim().parse::<u16>() {
+            Ok(p) if p > 0 => {
+                self.config.ssh.port = p;
+                Ok(())
+            }
+            _ => Err("SSH 端口无效，请填写 1-65535 之间的数字".to_string()),
+        }
+    }
+
     fn start_check(&mut self, ctx: &egui::Context) {
         if self.busy {
+            return;
+        }
+        if let Err(e) = self.sync_port() {
+            self.push_log(format!("⚠ {e}"));
             return;
         }
         self.busy = true;
@@ -99,8 +119,21 @@ impl RouterNatApp {
         let ctx_clone = ctx.clone();
 
         std::thread::spawn(move || {
-            let router = ssh::check_router_status(&ssh_cfg);
-            let stun = stun::detect_nat_type(&stun_server);
+            let (router, stun) = std::thread::scope(|s| {
+                let r_handle = s.spawn(|| ssh::check_router_status(&ssh_cfg));
+                let s_handle = s.spawn(|| stun::detect_nat_type(&stun_server));
+                let router = r_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("SSH 检测线程异常退出".to_string()));
+                let stun = s_handle.join().unwrap_or_else(|_| StunTestResult {
+                    nat_type: NatType::Unknown("STUN 检测线程异常退出".to_string()),
+                    server: stun_server.clone(),
+                    local_addr: "-".to_string(),
+                    mapped_addr: None,
+                    detail_logs: vec!["STUN 检测线程异常退出".to_string()],
+                });
+                (router, stun)
+            });
             let _ = tx.send(WorkerEvent::CheckDone { router, stun });
             ctx_clone.request_repaint();
         });
@@ -108,6 +141,10 @@ impl RouterNatApp {
 
     fn start_toggle_fullcone(&mut self, enable: bool, ctx: &egui::Context) {
         if self.busy {
+            return;
+        }
+        if let Err(e) = self.sync_port() {
+            self.push_log(format!("⚠ {e}"));
             return;
         }
         self.busy = true;
@@ -131,7 +168,11 @@ impl RouterNatApp {
             } else {
                 ssh::disable_fullcone(&ssh_cfg)
             };
-            let router = ssh::check_router_status(&ssh_cfg);
+            let router = if action_res.is_ok() {
+                Some(ssh::check_router_status(&ssh_cfg))
+            } else {
+                None
+            };
             let stun = stun::detect_nat_type(&stun_server);
             let _ = tx.send(WorkerEvent::ToggleDone {
                 action_name,
@@ -147,56 +188,76 @@ impl RouterNatApp {
         let Some(rx) = &self.rx else {
             return;
         };
-        if let Ok(event) = rx.try_recv() {
-            self.busy = false;
-            self.busy_text.clear();
-            self.rx = None;
+        match rx.try_recv() {
+            Ok(event) => {
+                self.busy = false;
+                self.busy_text.clear();
+                self.rx = None;
 
-            match event {
-                WorkerEvent::CheckDone { router, stun } => {
-                    self.apply_results(router, stun);
-                }
-                WorkerEvent::ToggleDone {
-                    action_name,
-                    action_res,
-                    router,
-                    stun,
-                } => {
-                    match action_res {
-                        Ok(msg) => self.push_log(format!("✅ {action_name} 成功: {}", msg.trim())),
-                        Err(e) => self.push_log(format!("❌ {action_name} 失败: {e}")),
+                match event {
+                    WorkerEvent::CheckDone { router, stun } => {
+                        self.apply_results(Some(router), stun);
                     }
-                    self.apply_results(router, stun);
+                    WorkerEvent::ToggleDone {
+                        action_name,
+                        action_res,
+                        router,
+                        stun,
+                    } => {
+                        match action_res {
+                            Ok(msg) => {
+                                self.push_log(format!("✅ {action_name} 成功: {}", msg.trim()))
+                            }
+                            Err(e) => {
+                                self.push_log(format!("❌ {action_name} 失败: {e}"));
+                                self.router_error = Some(e);
+                            }
+                        }
+                        self.apply_results(router, stun);
+                    }
                 }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.busy = false;
+                self.busy_text.clear();
+                self.rx = None;
+                self.push_log("⚠ 后台任务意外中断，请重试。");
             }
         }
     }
 
-    fn apply_results(&mut self, router: Result<RouterStatus, String>, stun: StunTestResult) {
-        match router {
-            Ok(status) => {
-                self.push_log(format!(
-                    "📡 路由器: {} | WAN={} ({}) | 内核支持={} | 规则启用={}",
-                    status.model,
-                    status.wan_if,
-                    status.wan_ip,
-                    if status.kernel_supports_fullcone {
-                        "是"
-                    } else {
-                        "否"
-                    },
-                    if status.is_fullcone_active() {
-                        "已开启"
-                    } else {
-                        "未开启"
-                    }
-                ));
-                self.router_error = None;
-                self.router_status = Some(status);
-            }
-            Err(e) => {
-                self.push_log(format!("⚠ SSH 状态读取失败: {e}"));
-                self.router_error = Some(e);
+    fn apply_results(
+        &mut self,
+        router: Option<Result<RouterStatus, String>>,
+        stun: StunTestResult,
+    ) {
+        if let Some(router) = router {
+            match router {
+                Ok(status) => {
+                    self.push_log(format!(
+                        "📡 路由器: {} | WAN={} ({}) | 内核支持={} | 规则启用={}",
+                        status.model,
+                        status.wan_if,
+                        status.wan_ip,
+                        if status.kernel_supports_fullcone {
+                            "是"
+                        } else {
+                            "否"
+                        },
+                        if status.is_fullcone_active() {
+                            "已开启"
+                        } else {
+                            "未开启"
+                        }
+                    ));
+                    self.router_error = None;
+                    self.router_status = Some(status);
+                }
+                Err(e) => {
+                    self.push_log(format!("⚠ SSH 状态读取失败: {e}"));
+                    self.router_error = Some(e);
+                }
             }
         }
 
@@ -231,16 +292,17 @@ impl eframe::App for RouterNatApp {
                             egui::TextEdit::singleline(&mut self.config.ssh.host),
                         );
                         ui.label("端口:");
-                        let mut port_str = self.config.ssh.port.to_string();
                         if ui
                             .add_sized(
                                 [90.0, 24.0],
-                                egui::TextEdit::singleline(&mut port_str),
+                                egui::TextEdit::singleline(&mut self.port_input),
                             )
                             .changed()
                         {
-                            if let Ok(p) = port_str.trim().parse::<u16>() {
-                                self.config.ssh.port = p;
+                            if let Ok(p) = self.port_input.trim().parse::<u16>() {
+                                if p > 0 {
+                                    self.config.ssh.port = p;
+                                }
                             }
                         }
                         ui.end_row();
@@ -271,12 +333,12 @@ impl eframe::App for RouterNatApp {
                 ui.horizontal(|ui| {
                     ui.label("STUN 服务器:");
                     ui.add_sized(
-                        [240.0, 24.0],
+                        [210.0, 24.0],
                         egui::TextEdit::singleline(&mut self.config.stun_server),
                     );
                     egui::ComboBox::from_id_salt("stun_presets")
                         .selected_text("常用预设")
-                        .width(100.0)
+                        .width(95.0)
                         .show_ui(ui, |ui| {
                             for &preset in PRESET_STUN_SERVERS {
                                 if ui
@@ -287,10 +349,23 @@ impl eframe::App for RouterNatApp {
                                 }
                             }
                         });
+                    ui.checkbox(&mut self.config.save_password, "保存密码");
                     if ui.button("💾 保存配置").clicked() {
-                        match save_config(&self.config) {
-                            Ok(path) => self.push_log(format!("已保存配置到 {}", path.display())),
-                            Err(e) => self.push_log(format!("保存配置失败: {e}")),
+                        if let Err(e) = self.sync_port() {
+                            self.push_log(format!("保存配置失败: {e}"));
+                        } else {
+                            match save_config(&self.config) {
+                                Ok(path) => self.push_log(format!(
+                                    "已保存配置到 {}{}",
+                                    path.display(),
+                                    if self.config.save_password {
+                                        "（含明文密码）"
+                                    } else {
+                                        "（未保存密码）"
+                                    }
+                                )),
+                                Err(e) => self.push_log(format!("保存配置失败: {e}")),
+                            }
                         }
                     }
                 });
@@ -350,6 +425,9 @@ impl eframe::App for RouterNatApp {
                         ui.colored_label(egui::Color32::from_rgb(220, 80, 80), err);
                     } else if let Some(st) = &self.router_status {
                         ui.label(format!("型号: {}", st.model));
+                        if !st.firmware.trim_matches(['.', '_']).is_empty() {
+                            ui.label(format!("固件: {}", st.firmware));
+                        }
                         ui.label(format!(
                             "WAN: {} ({}){}",
                             st.wan_if,
@@ -384,7 +462,9 @@ impl eframe::App for RouterNatApp {
                             NatType::FullCone | NatType::OpenInternet => {
                                 egui::Color32::from_rgb(60, 200, 100)
                             }
-                            NatType::RestrictedCone | NatType::PortRestrictedCone => {
+                            NatType::RestrictedCone
+                            | NatType::PortRestrictedCone
+                            | NatType::SymmetricUdpFirewall => {
                                 egui::Color32::from_rgb(235, 180, 50)
                             }
                             _ => egui::Color32::from_rgb(225, 85, 85),
@@ -400,8 +480,12 @@ impl eframe::App for RouterNatApp {
                             res.mapped_addr.as_deref().unwrap_or("-")
                         ));
                         ui.label(format!("本地端点: {}", res.local_addr));
-                        if matches!(res.nat_type, NatType::PortRestrictedCone | NatType::RestrictedCone)
-                        {
+                        if matches!(
+                            res.nat_type,
+                            NatType::PortRestrictedCone
+                                | NatType::RestrictedCone
+                                | NatType::SymmetricUdpFirewall
+                        ) {
                             ui.small("提示: 若路由器已开启 FullCone，请确认 Windows 防火墙已放行本程序且 STUN 走国内直连。");
                         }
                     } else {
@@ -455,7 +539,11 @@ fn load_config() -> AppConfig {
 
 fn save_config(cfg: &AppConfig) -> Result<PathBuf, String> {
     let path = config_path();
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    let mut to_save = cfg.clone();
+    if !to_save.save_password {
+        to_save.ssh.password.clear();
+    }
+    let json = serde_json::to_string_pretty(&to_save).map_err(|e| e.to_string())?;
     fs::write(&path, json).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -467,13 +555,14 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
     ];
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded = false;
+
     for path in font_candidates {
         if let Ok(bytes) = fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "cn_font".to_owned(),
-                egui::FontData::from_owned(bytes),
-            );
+            fonts
+                .font_data
+                .insert("cn_font".to_owned(), egui::FontData::from_owned(bytes));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -484,9 +573,31 @@ fn setup_chinese_fonts(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .push("cn_font".to_owned());
-            ctx.set_fonts(fonts);
+            loaded = true;
             break;
         }
+    }
+
+    if let Ok(emoji_bytes) = fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
+        fonts.font_data.insert(
+            "emoji_font".to_owned(),
+            egui::FontData::from_owned(emoji_bytes),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("emoji_font".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("emoji_font".to_owned());
+        loaded = true;
+    }
+
+    if loaded {
+        ctx.set_fonts(fonts);
     }
 }
 
