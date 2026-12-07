@@ -499,11 +499,17 @@ fn main() -> eframe::Result<()> {
         std::process::exit(0);
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([640.0, 580.0])
+        .with_min_inner_size([580.0, 500.0])
+        .with_title("华硕路由器 NAT1 (FullCone) 助手");
+
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 580.0])
-            .with_min_inner_size([580.0, 500.0])
-            .with_title("华硕路由器 NAT1 (FullCone) 助手"),
+        viewport,
         ..Default::default()
     };
 
