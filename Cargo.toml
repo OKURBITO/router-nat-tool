@@ -1,6 +1,6 @@
 [package]
 name = "router_nat_tool"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "ASUS Router SSH FullCone NAT (NAT1) & STUN Tester GUI"
 
