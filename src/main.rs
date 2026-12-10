@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod firewall;
 mod ssh;
 mod stun;
 
 use eframe::egui;
+use firewall::FirewallState;
 use serde::{Deserialize, Serialize};
 use ssh::{RouterStatus, SshConfig};
 use std::fs;
@@ -25,6 +27,8 @@ struct AppConfig {
     stun_server: String,
     #[serde(default)]
     save_password: bool,
+    #[serde(default)]
+    firewall_prompt_dismissed: bool,
 }
 
 impl Default for AppConfig {
@@ -33,8 +37,14 @@ impl Default for AppConfig {
             ssh: SshConfig::default(),
             stun_server: PRESET_STUN_SERVERS[0].to_string(),
             save_password: false,
+            firewall_prompt_dismissed: false,
         }
     }
+}
+
+enum FirewallEvent {
+    Checked(FirewallState),
+    AllowDone(Result<String, String>),
 }
 
 enum WorkerEvent {
@@ -61,6 +71,10 @@ struct RouterNatApp {
     stun_result: Option<StunTestResult>,
     logs: Vec<String>,
     rx: Option<Receiver<WorkerEvent>>,
+    firewall_state: FirewallState,
+    firewall_busy: bool,
+    show_firewall_modal: bool,
+    fw_rx: Option<Receiver<FirewallEvent>>,
 }
 
 impl RouterNatApp {
@@ -68,6 +82,16 @@ impl RouterNatApp {
         setup_chinese_fonts(&cc.egui_ctx);
         let config = load_config();
         let port_input = config.ssh.port.to_string();
+
+        // Check Windows Firewall status in background on startup (no UAC prompt).
+        let (fw_tx, fw_rx) = mpsc::channel();
+        let ctx_clone = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let state = firewall::check_firewall_allowed();
+            let _ = fw_tx.send(FirewallEvent::Checked(state));
+            ctx_clone.request_repaint();
+        });
+
         Self {
             config,
             port_input,
@@ -79,6 +103,71 @@ impl RouterNatApp {
             stun_result: None,
             logs: vec!["就绪：请填写 SSH 密码后点击「检测 NAT 类型与路由器状态」。".to_string()],
             rx: None,
+            firewall_state: FirewallState::Unknown,
+            firewall_busy: false,
+            show_firewall_modal: false,
+            fw_rx: Some(fw_rx),
+        }
+    }
+
+    fn start_firewall_allow(&mut self, ctx: &egui::Context) {
+        if self.firewall_busy {
+            return;
+        }
+        self.firewall_busy = true;
+        self.show_firewall_modal = false;
+        self.push_log("🛡 正在请求 Windows 管理员授权以放行防火墙入站规则...");
+
+        let (tx, rx) = mpsc::channel();
+        self.fw_rx = Some(rx);
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = firewall::request_firewall_allow();
+            let _ = tx.send(FirewallEvent::AllowDone(res));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn poll_firewall(&mut self) {
+        let Some(rx) = &self.fw_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(FirewallEvent::Checked(state)) => {
+                self.fw_rx = None;
+                self.firewall_state = state;
+                match state {
+                    FirewallState::Allowed => {
+                        self.push_log("🛡 Windows 防火墙已放行本程序入站连接。");
+                    }
+                    FirewallState::NotAllowed => {
+                        self.push_log("⚠ 检测到 Windows 防火墙尚未放行本程序（可能导致 NAT1 被误判为 NAT3）。");
+                        if !self.config.firewall_prompt_dismissed {
+                            self.show_firewall_modal = true;
+                        }
+                    }
+                    FirewallState::Unknown => {}
+                }
+            }
+            Ok(FirewallEvent::AllowDone(res)) => {
+                self.fw_rx = None;
+                self.firewall_busy = false;
+                match res {
+                    Ok(msg) => {
+                        self.firewall_state = FirewallState::Allowed;
+                        self.push_log(format!("✅ {msg}"));
+                    }
+                    Err(e) => {
+                        self.push_log(format!("⚠ {e}"));
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.fw_rx = None;
+                self.firewall_busy = false;
+            }
         }
     }
 
@@ -272,6 +361,7 @@ impl RouterNatApp {
 impl eframe::App for RouterNatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
+        self.poll_firewall();
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading("华硕路由器 NAT1 (FullCone) 助手");
@@ -403,6 +493,32 @@ impl eframe::App for RouterNatApp {
                 if disable_btn.clicked() {
                     self.start_toggle_fullcone(false, ctx);
                 }
+
+                match self.firewall_state {
+                    FirewallState::Allowed => {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(
+                                egui::RichText::new("🛡 已放行")
+                                    .color(egui::Color32::from_rgb(70, 200, 110)),
+                            )
+                            .min_size(egui::vec2(88.0, 34.0)),
+                        )
+                        .on_disabled_hover_text("Windows 防火墙已放行本程序入站连接");
+                    }
+                    FirewallState::NotAllowed | FirewallState::Unknown => {
+                        let fw_btn = ui.add_enabled(
+                            !self.firewall_busy,
+                            egui::Button::new("🛡 放行防火墙").min_size(egui::vec2(96.0, 34.0)),
+                        );
+                        if fw_btn
+                            .on_hover_text("通过 UAC 管理员授权向 Windows 防火墙添加本程序入站放行规则")
+                            .clicked()
+                        {
+                            self.start_firewall_allow(ctx);
+                        }
+                    }
+                }
             });
 
             if self.busy {
@@ -426,7 +542,8 @@ impl eframe::App for RouterNatApp {
                     } else if let Some(st) = &self.router_status {
                         ui.label(format!("型号: {}", st.model));
                         if !st.firmware.trim_matches(['.', '_']).is_empty() {
-                            ui.label(format!("固件: {}", st.firmware));
+                            ui.add(egui::Label::new(format!("固件: {}", st.firmware)).truncate())
+                                .on_hover_text(&st.firmware);
                         }
                         ui.label(format!(
                             "WAN: {} ({}){}",
@@ -517,6 +634,45 @@ impl eframe::App for RouterNatApp {
                     });
             });
         });
+
+        // First-run Windows Firewall prompt modal
+        if self.show_firewall_modal {
+            egui::Window::new("🛡 Windows 防火墙放行提醒")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .fixed_size([400.0, 150.0])
+                .show(ctx, |ui| {
+                    ui.label("检测到本程序尚未在 Windows 防火墙中放行入站连接。");
+                    ui.add_space(4.0);
+                    ui.label("如果不放行，STUN 换 IP / 换端口的测试回包会被本机防火墙拦截，导致真实的 NAT1 被误判为 NAT3。");
+                    ui.add_space(8.0);
+                    ui.small("点击「立即申请放行」将弹出 Windows 管理员授权 (UAC) 窗口，自动添加专用与公用网络的入站放行规则。");
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("🛡 立即申请放行")
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(34, 139, 87)),
+                            )
+                            .clicked()
+                        {
+                            self.start_firewall_allow(ctx);
+                        }
+                        if ui.button("稍后再说").clicked() {
+                            self.show_firewall_modal = false;
+                        }
+                        if ui.button("不再提示").clicked() {
+                            self.show_firewall_modal = false;
+                            self.config.firewall_prompt_dismissed = true;
+                            let _ = save_config(&self.config);
+                        }
+                    });
+                });
+        }
     }
 }
 

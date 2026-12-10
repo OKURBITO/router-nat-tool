@@ -285,7 +285,7 @@ pub fn detect_nat_type(server_str: &str) -> StunTestResult {
 
     if *mapped1.ip() == local_ip && mapped1.port() == local_port {
         logs.push("本地地址与公网映射地址一致，继续 Test II 检查防火墙...".to_string());
-        if let Some(r2) = stun_request(&sock, server_addr, true, true, 2) {
+        if let Some(r2) = stun_request(&sock, server_addr, true, true, 4) {
             if r2.src.ip() != server_addr.ip() && r2.src.port() != server_addr.port() {
                 logs.push(format!("Test II 成功 ({}) -> Open Internet", r2.src));
                 return StunTestResult {
@@ -309,7 +309,7 @@ pub fn detect_nat_type(server_str: &str) -> StunTestResult {
 
     // Test II: Change IP + Change Port
     let mut rfc3489_unsupported = false;
-    if let Some(r2) = stun_request(&sock, server_addr, true, true, 2) {
+    if let Some(r2) = stun_request(&sock, server_addr, true, true, 4) {
         if r2.src.ip() != server_addr.ip() && r2.src.port() != server_addr.port() {
             logs.push(format!(
                 "Test II 成功: 收到不同 IP 与端口 ({}) 的回包 -> NAT1 (Full Cone)",
@@ -336,7 +336,7 @@ pub fn detect_nat_type(server_str: &str) -> StunTestResult {
     // Test I-B: Send Binding Request to CHANGED-ADDRESS to distinguish Symmetric NAT
     let mut test_1b_ok = false;
     if let Some(changed_addr) = r1.changed {
-        if let Some(r1b) = stun_request(&sock, changed_addr, false, false, 2) {
+        if let Some(r1b) = stun_request(&sock, changed_addr, false, false, 3) {
             if let Some(mapped2) = r1b.mapped {
                 test_1b_ok = true;
                 logs.push(format!("Test I-B ({changed_addr}) 映射={mapped2}"));
@@ -370,7 +370,7 @@ pub fn detect_nat_type(server_str: &str) -> StunTestResult {
     }
 
     // Test III: Change Port only
-    if let Some(r3) = stun_request(&sock, server_addr, false, true, 2) {
+    if let Some(r3) = stun_request(&sock, server_addr, false, true, 4) {
         if r3.src.port() != server_addr.port() {
             logs.push(format!(
                 "Test III 成功: 收到同 IP 不同端口 ({}) 回包 -> NAT2 (Restricted Cone)",
